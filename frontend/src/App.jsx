@@ -2,7 +2,9 @@
 import { useState, useEffect, useRef } from "react";
 import "./App.css";
 
-const API = "http://127.0.0.1:8000";
+const API = import.meta.env.DEV
+  ? "http://127.0.0.1:8000"
+  : "";
 
 async function request(path, options = {}) {
   const response = await fetch(`${API}${path}`, options);

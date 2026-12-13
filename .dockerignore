@@ -1,0 +1,12 @@
+.git
+**/.env
+**/.env.*
+**/venv
+**/.venv
+**/node_modules
+**/__pycache__
+**/*.db
+**/*.db-*
+**/*.pdf
+**/dist
+documents
