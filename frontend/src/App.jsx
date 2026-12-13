@@ -1,57 +1,203 @@
 
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect } from "react";
 import "./App.css";
 
+const API = "http://127.0.0.1:8000";
+
+async function request(url, options = {}) {
+  const response = await fetch(url, options);
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(
+      typeof data.detail === "string"
+        ? data.detail
+        : `Request failed: ${response.status}`
+    );
+  }
+
+  return data;
+}
+
 function App() {
-  const [file, setFile] = useState(null);
+  const [documents, setDocuments] = useState([]);
+  const [selectedDocument, setSelectedDocument] = useState(null);
   const [question, setQuestion] = useState("");
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [managing, setManaging] = useState(false);
+  const [error, setError] = useState("");
+
   const fileInput = useRef(null);
+  const chatEnd = useRef(null);
 
-  function handleFile(event) {
-    const selectedFile = event.target.files[0];
+  const busy = loading || uploading || historyLoading || managing;
 
-    if (selectedFile) {
-      setFile(selectedFile);
+  useEffect(() => {
+    request(`${API}/documents`)
+      .then(setDocuments)
+      .catch((error) => setError(error.message));
+  }, []);
+
+  useEffect(() => {
+    chatEnd.current?.scrollIntoView({
+      behavior: "smooth"
+    });
+  }, [messages, loading]);
+
+  async function handleFile(event) {
+    const file = event.target.files[0];
+
+    if (!file || busy) return;
+
+    setUploading(true);
+    setError("");
+
+    const formData = new FormData();
+    formData.append("file", file);
+
+    try {
+      const data = await request(`${API}/documents`, {
+        method: "POST",
+        body: formData
+      });
+
+      setDocuments((previous) => [data, ...previous]);
+      setSelectedDocument(data);
       setMessages([]);
+      setQuestion("");
+
+    } catch (error) {
+      setError(error.message);
+
+    } finally {
+      setUploading(false);
+      event.target.value = "";
+    }
+  }
+
+  async function selectDocument(document) {
+    if (busy) return;
+
+    setSelectedDocument(document);
+    setMessages([]);
+    setQuestion("");
+    setError("");
+    setHistoryLoading(true);
+
+    try {
+      const data = await request(
+        `${API}/documents/${document.id}/messages`
+      );
+
+      setMessages(data);
+
+    } catch (error) {
+      setError(error.message);
+
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
+
+  async function removeDocument(document) {
+    if (busy) return;
+
+    if (!window.confirm(`Delete ${document.filename}?`)) {
+      return;
+    }
+
+    setManaging(true);
+    setError("");
+
+    try {
+      await request(
+        `${API}/documents/${document.id}`,
+        { method: "DELETE" }
+      );
+
+      setDocuments((previous) =>
+        previous.filter(
+          (item) => item.id !== document.id
+        )
+      );
+
+      if (selectedDocument?.id === document.id) {
+        setSelectedDocument(null);
+        setMessages([]);
+        setQuestion("");
+      }
+
+    } catch (error) {
+      setError(error.message);
+
+    } finally {
+      setManaging(false);
+    }
+  }
+
+  async function clearConversation() {
+    if (!selectedDocument || busy) return;
+
+    if (!window.confirm("Clear this conversation permanently?")) {
+      return;
+    }
+
+    setManaging(true);
+    setError("");
+
+    try {
+      await request(
+        `${API}/documents/${selectedDocument.id}/messages`,
+        { method: "DELETE" }
+      );
+
+      setMessages([]);
+      setQuestion("");
+
+    } catch (error) {
+      setError(error.message);
+
+    } finally {
+      setManaging(false);
     }
   }
 
   async function askQuestion(event) {
     event.preventDefault();
 
-    if (!file || !question.trim() || loading) return;
+    if (!selectedDocument || !question.trim() || busy) {
+      return;
+    }
 
     const currentQuestion = question.trim();
 
     setMessages((previous) => [
       ...previous,
-      { role: "user", content: currentQuestion }
+      {
+        role: "user",
+        content: currentQuestion
+      }
     ]);
 
     setQuestion("");
     setLoading(true);
+    setError("");
 
     const formData = new FormData();
-
     formData.append("question", currentQuestion);
-    formData.append("file", file);
 
     try {
-      const response = await fetch(
-        "http://127.0.0.1:8000/ask",
+      const data = await request(
+        `${API}/documents/${selectedDocument.id}/ask`,
         {
           method: "POST",
           body: formData
         }
       );
-
-      if (!response.ok) {
-        throw new Error(`Server error: ${response.status}`);
-      }
-
-      const data = await response.json();
 
       setMessages((previous) => [
         ...previous,
@@ -61,6 +207,7 @@ function App() {
           sources: data.sources || []
         }
       ]);
+
     } catch (error) {
       setMessages((previous) => [
         ...previous,
@@ -69,6 +216,7 @@ function App() {
           content: error.message
         }
       ]);
+
     } finally {
       setLoading(false);
     }
@@ -86,10 +234,10 @@ function App() {
 
         <button
           className="upload-button"
-          disabled={loading}
+          disabled={busy}
           onClick={() => fileInput.current.click()}
         >
-          + Upload PDF
+          {uploading ? "Uploading..." : "+ Upload PDF"}
         </button>
 
         <input
@@ -101,22 +249,59 @@ function App() {
         />
 
         <p className="section-label">
-          YOUR DOCUMENT
+          YOUR DOCUMENTS ({documents.length})
         </p>
 
-        {file ? (
-          <div className="document">
-            <span>PDF</span>
-            <p>{file.name}</p>
-          </div>
-        ) : (
-          <p className="muted">
-            No document uploaded
-          </p>
+        <div className="document-list">
+
+          {documents.length === 0 && (
+            <p className="muted">
+              No saved documents
+            </p>
+          )}
+
+          {documents.map((document) => (
+            <div
+              key={document.id}
+              className={`document ${
+                selectedDocument?.id === document.id
+                  ? "active-document"
+                  : ""
+              }`}
+            >
+
+              <button
+                className="document-select"
+                disabled={busy}
+                onClick={() => selectDocument(document)}
+              >
+                <span>PDF</span>
+                <p>{document.filename}</p>
+                <small>
+                  {document.total_pages} pages
+                </small>
+              </button>
+
+              <button
+                className="delete-button"
+                disabled={busy}
+                aria-label={`Delete ${document.filename}`}
+                onClick={() => removeDocument(document)}
+              >
+                ×
+              </button>
+
+            </div>
+          ))}
+
+        </div>
+
+        {error && (
+          <p className="error-text">{error}</p>
         )}
 
         <div className="sidebar-footer">
-          DocuMind v0.4.0
+          DocuMind v0.6.0
         </div>
 
       </aside>
@@ -124,18 +309,46 @@ function App() {
       <main className="main">
 
         <header className="header">
+
           <h3>Document Assistant</h3>
-          <span>AI Workspace</span>
+
+          <span>
+            {selectedDocument
+              ? selectedDocument.filename
+              : "AI Workspace"}
+          </span>
+
+          {selectedDocument && (
+            <button
+              className="clear-chat"
+              disabled={busy || messages.length === 0}
+              onClick={clearConversation}
+            >
+              Clear chat
+            </button>
+          )}
+
         </header>
 
         <div className="chat">
 
-          {messages.length === 0 && (
+          {historyLoading && (
+            <div className="loading">
+              Loading conversation...
+            </div>
+          )}
+
+          {messages.length === 0 && !historyLoading && (
             <div className="welcome">
+
               <div className="welcome-icon">D</div>
+
               <h1>Your documents, reimagined.</h1>
+
               <p>
-                Upload. Ask. Understand.
+                {selectedDocument
+                  ? "Ask anything about your selected document."
+                  : "Upload or select a document to get started."}
               </p>
 
               <div className="suggestions">
@@ -146,12 +359,14 @@ function App() {
                 ].map((suggestion) => (
                   <button
                     key={suggestion}
+                    disabled={!selectedDocument || busy}
                     onClick={() => setQuestion(suggestion)}
                   >
                     {suggestion}
                   </button>
                 ))}
               </div>
+
             </div>
           )}
 
@@ -160,6 +375,7 @@ function App() {
               key={index}
               className={`message ${message.role}`}
             >
+
               <div className="message-label">
                 {message.role === "user"
                   ? "You"
@@ -179,6 +395,7 @@ function App() {
                   ))}
                 </div>
               )}
+
             </div>
           ))}
 
@@ -188,33 +405,40 @@ function App() {
             </div>
           )}
 
+          <div ref={chatEnd} />
+
         </div>
 
         <form
           className="question-form"
           onSubmit={askQuestion}
         >
+
           <input
             value={question}
             onChange={(event) =>
               setQuestion(event.target.value)
             }
             placeholder={
-              file
+              selectedDocument
                 ? "Ask your document..."
-                : "Upload a PDF to get started..."
+                : "Select a document first..."
             }
-            disabled={!file || loading}
+            disabled={!selectedDocument || busy}
           />
 
           <button
             type="submit"
+            aria-label="Send question"
             disabled={
-              !file || !question.trim() || loading
+              !selectedDocument ||
+              !question.trim() ||
+              busy
             }
           >
             ↑
           </button>
+
         </form>
 
         <footer>
@@ -223,6 +447,7 @@ function App() {
         </footer>
 
       </main>
+
     </div>
   );
 }

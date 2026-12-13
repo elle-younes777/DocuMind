@@ -6,3 +6,7 @@ node_modules/
 .next/
 documents/
 *.pyc
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
