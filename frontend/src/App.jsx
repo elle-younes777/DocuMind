@@ -1,12 +1,11 @@
 
-import { useState, useRef, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import "./App.css";
 
 const API = "http://127.0.0.1:8000";
 
-async function request(url, options = {}) {
-  const response = await fetch(url, options);
-
+async function request(path, options = {}) {
+  const response = await fetch(`${API}${path}`, options);
   const data = await response.json().catch(() => ({}));
 
   if (!response.ok) {
@@ -23,21 +22,20 @@ async function request(url, options = {}) {
 function App() {
   const [documents, setDocuments] = useState([]);
   const [selectedDocument, setSelectedDocument] = useState(null);
-  const [question, setQuestion] = useState("");
   const [messages, setMessages] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const [managing, setManaging] = useState(false);
+  const [question, setQuestion] = useState("");
+  const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+
+  const [viewer, setViewer] = useState(null);
+  const [pageLoading, setPageLoading] = useState(false);
+  const [pageError, setPageError] = useState("");
 
   const fileInput = useRef(null);
   const chatEnd = useRef(null);
 
-  const busy = loading || uploading || historyLoading || managing;
-
   useEffect(() => {
-    request(`${API}/documents`)
+    request("/documents")
       .then(setDocuments)
       .catch((error) => setError(error.message));
   }, []);
@@ -46,96 +44,98 @@ function App() {
     chatEnd.current?.scrollIntoView({
       behavior: "smooth"
     });
-  }, [messages, loading]);
+  }, [messages, busy]);
 
-  async function handleFile(event) {
+  async function uploadDocument(event) {
     const file = event.target.files[0];
 
-    if (!file || busy) return;
+    if (!file || busy || pageLoading) return;
 
-    setUploading(true);
+    setBusy("Uploading document...");
     setError("");
 
     const formData = new FormData();
     formData.append("file", file);
 
     try {
-      const data = await request(`${API}/documents`, {
+      const document = await request("/documents", {
         method: "POST",
         body: formData
       });
 
-      setDocuments((previous) => [data, ...previous]);
-      setSelectedDocument(data);
+      setDocuments((previous) => [document, ...previous]);
+      setSelectedDocument(document);
       setMessages([]);
       setQuestion("");
+      setViewer(null);
+      setPageError("");
 
     } catch (error) {
       setError(error.message);
 
     } finally {
-      setUploading(false);
+      setBusy("");
       event.target.value = "";
     }
   }
 
   async function selectDocument(document) {
-    if (busy) return;
+    if (busy || pageLoading) return;
 
     setSelectedDocument(document);
     setMessages([]);
     setQuestion("");
+    setViewer(null);
+    setPageError("");
     setError("");
-    setHistoryLoading(true);
+    setBusy("Loading conversation...");
 
     try {
-      const data = await request(
-        `${API}/documents/${document.id}/messages`
+      const history = await request(
+        `/documents/${document.id}/messages`
       );
 
-      setMessages(data);
+      setMessages(history);
 
     } catch (error) {
       setError(error.message);
 
     } finally {
-      setHistoryLoading(false);
+      setBusy("");
     }
   }
 
   async function removeDocument(document) {
-    if (busy) return;
+    if (busy || pageLoading) return;
 
     if (!window.confirm(`Delete ${document.filename}?`)) {
       return;
     }
 
-    setManaging(true);
+    setBusy("Deleting document...");
     setError("");
 
     try {
-      await request(
-        `${API}/documents/${document.id}`,
-        { method: "DELETE" }
-      );
+      await request(`/documents/${document.id}`, {
+        method: "DELETE"
+      });
 
       setDocuments((previous) =>
-        previous.filter(
-          (item) => item.id !== document.id
-        )
+        previous.filter((item) => item.id !== document.id)
       );
 
       if (selectedDocument?.id === document.id) {
         setSelectedDocument(null);
         setMessages([]);
         setQuestion("");
+        setViewer(null);
       }
 
     } catch (error) {
       setError(error.message);
 
     } finally {
-      setManaging(false);
+      setBusy("");
     }
   }
 
@@ -146,12 +146,12 @@ function App() {
       return;
     }
 
-    setManaging(true);
+    setBusy("Clearing conversation...");
     setError("");
 
     try {
       await request(
-        `${API}/documents/${selectedDocument.id}/messages`,
+        `/documents/${selectedDocument.id}/messages`,
         { method: "DELETE" }
       );
 
@@ -162,7 +162,32 @@ function App() {
       setError(error.message);
 
     } finally {
-      setManaging(false);
+      setBusy("");
+    }
+  }
+
+  async function openPage(page) {
+    if (!selectedDocument || pageLoading) return;
+
+    if (page < 1 || page > selectedDocument.total_pages) {
+      return;
+    }
+
+    setPageLoading(true);
+    setPageError("");
+
+    try {
+      const data = await request(
+        `/documents/${selectedDocument.id}/pages/${page}`
+      );
+
+      setViewer(data);
+
+    } catch (error) {
+      setPageError(error.message);
+
+    } finally {
+      setPageLoading(false);
     }
   }
 
@@ -177,14 +202,11 @@ function App() {
 
     setMessages((previous) => [
       ...previous,
-      {
-        role: "user",
-        content: currentQuestion
-      }
+      { role: "user", content: currentQuestion }
     ]);
 
     setQuestion("");
-    setLoading(true);
+    setBusy("Analyzing your document...");
     setError("");
 
     const formData = new FormData();
@@ -192,7 +214,7 @@ function App() {
 
     try {
       const data = await request(
-        `${API}/documents/${selectedDocument.id}/ask`,
+        `/documents/${selectedDocument.id}/ask`,
         {
           method: "POST",
           body: formData
@@ -217,16 +239,52 @@ function App() {
         }
       ]);
 
+      setQuestion(currentQuestion);
+
     } finally {
-      setLoading(false);
+      setBusy("");
     }
+  }
+
+  function renderAnswer(message) {
+    if (message.role !== "assistant") {
+      return message.content;
+    }
+
+    const parts = message.content.split(
+      /(\[Page\s+\d+\])/gi
+    );
+
+    return parts.map((part, index) => {
+      const match = part.match(
+        /^\[Page\s+(\d+)\]$/i
+      );
+
+      if (!match) return part;
+
+      const page = Number(match[1]);
+
+      if (!message.sources?.includes(page)) {
+        return part;
+      }
+
+      return (
+        <button
+          key={index}
+          className="inline-citation"
+          disabled={pageLoading}
+          onClick={() => openPage(page)}
+        >
+          Page {page}
+        </button>
+      );
+    });
   }
 
   return (
     <div className="app">
 
       <aside className="sidebar">
-
         <div className="brand">
           <div className="logo">D</div>
           <h2>DocuMind</h2>
@@ -234,17 +292,17 @@ function App() {
 
         <button
           className="upload-button"
-          disabled={busy}
+          disabled={!!busy || pageLoading}
           onClick={() => fileInput.current.click()}
         >
-          {uploading ? "Uploading..." : "+ Upload PDF"}
+          + Upload PDF
         </button>
 
         <input
           ref={fileInput}
           type="file"
           accept=".pdf"
-          onChange={handleFile}
+          onChange={uploadDocument}
           hidden
         />
 
@@ -253,11 +311,8 @@ function App() {
         </p>
 
         <div className="document-list">
-
           {documents.length === 0 && (
-            <p className="muted">
-              No saved documents
-            </p>
+            <p className="muted">No saved documents</p>
           )}
 
           {documents.map((document) => (
@@ -269,31 +324,26 @@ function App() {
                   : ""
               }`}
             >
-
               <button
                 className="document-select"
-                disabled={busy}
+                disabled={!!busy || pageLoading}
                 onClick={() => selectDocument(document)}
               >
                 <span>PDF</span>
                 <p>{document.filename}</p>
-                <small>
-                  {document.total_pages} pages
-                </small>
+                <small>{document.total_pages} pages</small>
               </button>
 
               <button
                 className="delete-button"
-                disabled={busy}
-                aria-label={`Delete ${document.filename}`}
+                disabled={!!busy || pageLoading}
                 onClick={() => removeDocument(document)}
+                aria-label={`Delete ${document.filename}`}
               >
                 ×
               </button>
-
             </div>
           ))}
-
         </div>
 
         {error && (
@@ -301,54 +351,55 @@ function App() {
         )}
 
         <div className="sidebar-footer">
-          DocuMind v0.6.0
+          DocuMind v0.7.0
+          <small>Intelligence upgrade</small>
         </div>
-
       </aside>
 
       <main className="main">
-
         <header className="header">
-
-          <h3>Document Assistant</h3>
-
-          <span>
-            {selectedDocument
-              ? selectedDocument.filename
-              : "AI Workspace"}
-          </span>
+          <div className="header-title">
+            <h3>Document Assistant</h3>
+            <span>
+              {selectedDocument
+                ? selectedDocument.filename
+                : "AI Workspace"}
+            </span>
+          </div>
 
           {selectedDocument && (
-            <button
-              className="clear-chat"
-              disabled={busy || messages.length === 0}
-              onClick={clearConversation}
-            >
-              Clear chat
-            </button>
-          )}
+            <div className="header-actions">
+              <button
+                className="secondary-button"
+                disabled={pageLoading || !!busy}
+                onClick={() => openPage(1)}
+              >
+                View document
+              </button>
 
+              <button
+                className="secondary-button"
+                disabled={!!busy || !messages.length}
+                onClick={clearConversation}
+              >
+                Clear chat
+              </button>
+            </div>
+          )}
         </header>
 
         <div className="chat">
 
-          {historyLoading && (
-            <div className="loading">
-              Loading conversation...
-            </div>
-          )}
-
-          {messages.length === 0 && !historyLoading && (
+          {!messages.length && !busy && (
             <div className="welcome">
-
               <div className="welcome-icon">D</div>
 
               <h1>Your documents, reimagined.</h1>
 
               <p>
                 {selectedDocument
-                  ? "Ask anything about your selected document."
-                  : "Upload or select a document to get started."}
+                  ? "Explore your document with intelligent answers."
+                  : "Upload or select a PDF to get started."}
               </p>
 
               <div className="suggestions">
@@ -359,14 +410,13 @@ function App() {
                 ].map((suggestion) => (
                   <button
                     key={suggestion}
-                    disabled={!selectedDocument || busy}
+                    disabled={!selectedDocument || !!busy}
                     onClick={() => setQuestion(suggestion)}
                   >
                     {suggestion}
                   </button>
                 ))}
               </div>
-
             </div>
           )}
 
@@ -375,7 +425,6 @@ function App() {
               key={index}
               className={`message ${message.role}`}
             >
-
               <div className="message-label">
                 {message.role === "user"
                   ? "You"
@@ -384,38 +433,47 @@ function App() {
                   : "DocuMind AI"}
               </div>
 
-              <p>{message.content}</p>
+              <p>{renderAnswer(message)}</p>
 
               {message.sources?.length > 0 && (
                 <div className="sources">
+                  <small>Source references</small>
+
                   {message.sources.map((page) => (
-                    <span key={page}>
-                      Page {page}
-                    </span>
+                    <button
+                      key={page}
+                      disabled={pageLoading}
+                      onClick={() => openPage(page)}
+                    >
+                      Page {page} ↗
+                    </button>
                   ))}
                 </div>
               )}
-
             </div>
           ))}
 
-          {loading && (
+          {busy && (
             <div className="loading">
-              Analyzing your document...
+              <span className="spinner" />
+              {busy}
             </div>
           )}
 
           <div ref={chatEnd} />
-
         </div>
+
+        {pageError && (
+          <p className="error-text">{pageError}</p>
+        )}
 
         <form
           className="question-form"
           onSubmit={askQuestion}
         >
-
           <input
             value={question}
+            maxLength={2000}
             onChange={(event) =>
               setQuestion(event.target.value)
             }
@@ -424,7 +482,7 @@ function App() {
                 ? "Ask your document..."
                 : "Select a document first..."
             }
-            disabled={!selectedDocument || busy}
+            disabled={!selectedDocument || !!busy}
           />
 
           <button
@@ -433,21 +491,87 @@ function App() {
             disabled={
               !selectedDocument ||
               !question.trim() ||
-              busy
+              !!busy
             }
           >
             ↑
           </button>
-
         </form>
 
         <footer>
           AI-generated answers may contain mistakes.
-          Verify important information.
+          Verify important information using sources.
         </footer>
-
       </main>
 
+      {(viewer || pageLoading) && (
+        <aside className="source-panel">
+
+          <div className="source-header">
+            <div>
+              <h3>Source viewer</h3>
+              <small>Extracted document text</small>
+            </div>
+
+            <button
+              className="close-viewer"
+              disabled={pageLoading}
+              onClick={() => setViewer(null)}
+              aria-label="Close source viewer"
+            >
+              ×
+            </button>
+          </div>
+
+          {pageLoading && (
+            <div className="loading">Loading page...</div>
+          )}
+
+          {viewer && (
+            <>
+              <div className="page-navigation">
+                <button
+                  disabled={viewer.page <= 1 || pageLoading}
+                  onClick={() => openPage(viewer.page - 1)}
+                >
+                  ‹
+                </button>
+
+                <span>
+                  Page {viewer.page} of {viewer.total_pages}
+                </span>
+
+                <button
+                  disabled={
+                    viewer.page >= viewer.total_pages ||
+                    pageLoading
+                  }
+                  onClick={() => openPage(viewer.page + 1)}
+                >
+                  ›
+                </button>
+              </div>
+
+              <div className="page-paper">
+                <div className="paper-heading">
+                  {selectedDocument?.filename}
+                </div>
+
+                <p>
+                  {viewer.text.trim()
+                    ? viewer.text
+                    : "No extractable text on this page."}
+                </p>
+
+                <div className="paper-number">
+                  {viewer.page}
+                </div>
+              </div>
+            </>
+          )}
+
+        </aside>
+      )}
     </div>
   );
 }

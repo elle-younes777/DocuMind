@@ -8,6 +8,7 @@ from fastapi import (
 )
 
 from fastapi.middleware.cors import CORSMiddleware
+from openai import APIStatusError, APIConnectionError
 
 from pdf_reader import extract_text
 from search_service import search_document
@@ -26,13 +27,16 @@ from database import (
 
 app = FastAPI(
     title="DocuMind API",
-    description="AI-powered document assistant",
-    version="0.6.0"
+    description="AI-powered document intelligence",
+    version="0.7.0"
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173"
+    ],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"]
@@ -55,7 +59,7 @@ async def read_pdf(file):
     if len(content) > MAX_FILE_SIZE:
         raise HTTPException(
             status_code=413,
-            detail="PDF exceeds the 20 MB size limit."
+            detail="PDF exceeds the 20 MB limit."
         )
 
     try:
@@ -63,19 +67,37 @@ async def read_pdf(file):
     except Exception:
         raise HTTPException(
             status_code=400,
-            detail="Unable to read the PDF."
+            detail="Unable to read this PDF."
         )
 
     if not pages:
         raise HTTPException(
             status_code=400,
-            detail="The PDF contains no pages."
+            detail="This PDF contains no pages."
+        )
+
+    if not any(page["text"].strip() for page in pages):
+        raise HTTPException(
+            status_code=400,
+            detail="No readable text found. Scanned PDFs are not supported yet."
         )
 
     return pages
 
 
-def generate_answer(question, pages):
+def require_document(document_id):
+    pages = get_document_pages(document_id)
+
+    if not pages:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found."
+        )
+
+    return pages
+
+
+def generate_answer(question, pages, history=None):
     question = question.strip()
 
     if not question:
@@ -84,33 +106,64 @@ def generate_answer(question, pages):
             detail="Please enter a question."
         )
 
-    relevant_chunks = search_document(question, pages)
+    if len(question) > 2000:
+        raise HTTPException(
+            status_code=400,
+            detail="Question exceeds 2000 characters."
+        )
 
-    if not relevant_chunks:
+    chunks = search_document(
+        question,
+        pages,
+        top_k=4,
+        history=history
+    )
+
+    if not chunks:
         return {
             "question": question,
-            "answer": "I could not find the answer in this document.",
+            "answer": "No readable information was found.",
             "sources": []
         }
 
     try:
-        answer = ask_ai(question, relevant_chunks)
+        result = ask_ai(question, chunks, history)
 
-        if not answer:
-            raise ValueError("Empty AI response")
+    except APIConnectionError:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to connect to the AI provider."
+        )
+
+    except APIStatusError as error:
+        status = error.status_code
+
+        if status == 402:
+            detail = "AI credits or key budget exhausted."
+        elif status in (401, 403):
+            detail = "AI authentication or permission error."
+        elif status == 429:
+            detail = "AI rate limit reached. Try again later."
+        elif status == 400:
+            detail = "AI rejected the request or exceeded its token limit."
+        else:
+            detail = "AI provider is temporarily unavailable."
+
+        raise HTTPException(
+            status_code=502,
+            detail=detail
+        )
 
     except Exception:
         raise HTTPException(
             status_code=502,
-            detail="AI request failed. Check your credits or try again."
+            detail="Unable to generate an AI answer."
         )
 
     return {
         "question": question,
-        "answer": answer,
-        "sources": [
-            chunk["page"] for chunk in relevant_chunks
-        ]
+        "answer": result["answer"],
+        "sources": result["sources"]
     }
 
 
@@ -119,7 +172,7 @@ def home():
     return {
         "message": "Welcome to DocuMind",
         "status": "online",
-        "version": "0.6.0"
+        "version": "0.7.0"
     }
 
 
@@ -151,11 +204,7 @@ async def ask_document(
 @app.post("/documents")
 async def store_document(file: UploadFile = File(...)):
     pages = await read_pdf(file)
-
-    document_id = save_document(
-        file.filename,
-        pages
-    )
+    document_id = save_document(file.filename, pages)
 
     return {
         "id": document_id,
@@ -172,18 +221,29 @@ def list_documents():
 
 @app.get("/documents/{document_id}")
 def retrieve_document(document_id: int):
-    pages = get_document_pages(document_id)
-
-    if not pages:
-        raise HTTPException(
-            status_code=404,
-            detail="Document not found."
-        )
-
     return {
         "document_id": document_id,
-        "pages": pages
+        "pages": require_document(document_id)
     }
+
+
+@app.get("/documents/{document_id}/pages/{page_number}")
+def retrieve_page(document_id: int, page_number: int):
+    pages = require_document(document_id)
+
+    for page in pages:
+        if page["page"] == page_number:
+            return {
+                "document_id": document_id,
+                "page": page_number,
+                "total_pages": len(pages),
+                "text": page["text"]
+            }
+
+    raise HTTPException(
+        status_code=404,
+        detail="Page not found."
+    )
 
 
 @app.delete("/documents/{document_id}")
@@ -194,9 +254,7 @@ def remove_document(document_id: int):
             detail="Document not found."
         )
 
-    return {
-        "message": "Document deleted successfully."
-    }
+    return {"message": "Document deleted successfully."}
 
 
 @app.post("/documents/{document_id}/ask")
@@ -204,15 +262,14 @@ def ask_saved_document(
     document_id: int,
     question: str = Form(...)
 ):
-    pages = get_document_pages(document_id)
+    pages = require_document(document_id)
+    history = get_messages(document_id)
 
-    if not pages:
-        raise HTTPException(
-            status_code=404,
-            detail="Document not found."
-        )
-
-    result = generate_answer(question, pages)
+    result = generate_answer(
+        question,
+        pages,
+        history
+    )
 
     save_conversation(
         document_id,
@@ -226,25 +283,13 @@ def ask_saved_document(
 
 @app.get("/documents/{document_id}/messages")
 def retrieve_messages(document_id: int):
-    if not get_document_pages(document_id):
-        raise HTTPException(
-            status_code=404,
-            detail="Document not found."
-        )
-
+    require_document(document_id)
     return get_messages(document_id)
 
 
 @app.delete("/documents/{document_id}/messages")
 def reset_conversation(document_id: int):
-    if not get_document_pages(document_id):
-        raise HTTPException(
-            status_code=404,
-            detail="Document not found."
-        )
-
+    require_document(document_id)
     clear_messages(document_id)
 
-    return {
-        "message": "Conversation cleared successfully."
-    }
+    return {"message": "Conversation cleared successfully."}
